@@ -1,0 +1,92 @@
+name: Build Music Listener APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Verify Android SDK
+        shell: bash
+        run: |
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          if [[ ! -f "$SDK/platforms/android-36/android.jar" || ! -d "$SDK/build-tools/36.0.0" || ! -d "$SDK/build-tools/35.0.0" ]]; then
+            SDKMANAGER="$(command -v sdkmanager || true)"
+            if [[ -z "$SDKMANAGER" ]]; then
+              SDKMANAGER="$(find "$SDK/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -V | tail -1)"
+            fi
+            test -n "$SDKMANAGER"
+            "$SDKMANAGER" --sdk_root="$SDK" "platforms;android-36" "build-tools;36.0.0" "build-tools;35.0.0"
+          fi
+          test -f "$SDK/platforms/android-36/android.jar"
+      - name: Install locked dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Test player
+        run: npm test
+      - name: Generate optimized Android project
+        run: npm run android:setup
+      - name: Test minified player
+        run: npm run test:release
+      - name: Prepare optional upload key
+        shell: bash
+        env:
+          KEY_BASE64: ${{ secrets.LISTENER_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.LISTENER_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.LISTENER_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.LISTENER_KEY_PASSWORD }}
+        run: |
+          if [[ -n "$KEY_BASE64" ]]; then
+            test -n "$STORE_PASSWORD" && test -n "$KEY_ALIAS" && test -n "$KEY_PASSWORD"
+            umask 077
+            printf '%s' "$KEY_BASE64" | base64 --decode > "$RUNNER_TEMP/listener-upload.jks"
+            echo "LISTENER_KEYSTORE=$RUNNER_TEMP/listener-upload.jks" >> "$GITHUB_ENV"
+          fi
+      - name: Build optimized release APK and AAB
+        working-directory: android
+        env:
+          LISTENER_STORE_PASSWORD: ${{ secrets.LISTENER_STORE_PASSWORD }}
+          LISTENER_KEY_ALIAS: ${{ secrets.LISTENER_KEY_ALIAS }}
+          LISTENER_KEY_PASSWORD: ${{ secrets.LISTENER_KEY_PASSWORD }}
+        run: bash gradlew --no-daemon assembleRelease bundleRelease
+      - name: Prepare artifacts
+        shell: bash
+        run: |
+          mkdir -p dist
+          SDK="$ANDROID_HOME/build-tools/36.0.0"
+          if [[ -n "${LISTENER_KEYSTORE:-}" ]]; then
+            cp android/app/build/outputs/apk/release/app-release.apk dist/Music-Listener.apk
+            cp android/app/build/outputs/bundle/release/app-release.aab dist/Music-Listener.aab
+          else
+            # Ephemeral testing key; never a production upload key.
+            keytool -genkeypair -keystore "$RUNNER_TEMP/listener-test.jks" -storepass testpass123 -keypass testpass123 -alias test -keyalg RSA -keysize 2048 -validity 365 -dname "CN=Music Listener Test"
+            "$SDK/zipalign" -f -P 16 4 android/app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/listener-aligned.apk"
+            "$SDK/apksigner" sign --ks "$RUNNER_TEMP/listener-test.jks" --ks-pass pass:testpass123 --key-pass pass:testpass123 --out dist/Music-Listener-Test.apk "$RUNNER_TEMP/listener-aligned.apk"
+            cp android/app/build/outputs/bundle/release/app-release.aab dist/Music-Listener-Unsigned.aab
+          fi
+          "$SDK/apksigner" verify --verbose dist/*.apk
+          (cd node_modules/lamejs && zip -qr "$GITHUB_WORKSPACE/dist/lamejs-1.2.1-source.zip" src LICENSE README.md package.json lame.min.js lame.all.js)
+          ls -lh dist
+      - name: Upload APK and bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: Music-Listener-Release
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Remove signing keys
+        if: always()
+        run: rm -f "$RUNNER_TEMP/listener-upload.jks" "$RUNNER_TEMP/listener-test.jks"
